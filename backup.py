@@ -1,5 +1,8 @@
 """One-shot, SQLite-only Vaultwarden backup to Dropbox."""
 import argparse
+import json
+import urllib.request
+import urllib.parse
 import contextlib
 import datetime as dt
 import fcntl
@@ -79,12 +82,18 @@ def encrypt_archive(data, work, recipient, name):
     output = work / name
     db_snapshot(data / 'db.sqlite3', snap)
     proc = subprocess.Popen(['age', '-r', recipient, '-o', str(output)], stdin=subprocess.PIPE)
+    # The writer can block on a hung child, so a watchdog kills the process.
+    import threading
+    watchdog = threading.Timer(1800, proc.kill)
+    watchdog.daemon = True
+    watchdog.start()
     try:
         with proc.stdin as stream:
             write_archive(stream, data, snap)
         if proc.wait() != 0 or output.stat().st_size == 0:
             raise RuntimeError('age encryption failed')
     finally:
+        watchdog.cancel()
         if proc.poll() is None:
             proc.kill()
             proc.wait()
@@ -120,11 +129,16 @@ def assert_account(dbx):
 def list_files(dbx, folder):
     from dropbox.files import FileMetadata
     page = dbx.files_list_folder(folder, recursive=False)
-    while True:
+    cursors = set()
+    for _ in range(10000):
         yield from (entry for entry in page.entries if isinstance(entry, FileMetadata))
         if not page.has_more:
-            break
+            return
+        if not page.cursor or page.cursor in cursors:
+            raise RuntimeError('Invalid or repeated pagination cursor')
+        cursors.add(page.cursor)
         page = dbx.files_list_folder_continue(page.cursor)
+    raise RuntimeError('Pagination safety limit exceeded')
 
 
 def upload(dbx, local, remote):
@@ -134,7 +148,7 @@ def upload(dbx, local, remote):
     with local.open('rb') as stream:
         first = stream.read(CHUNK)
         if size <= CHUNK:
-            dbx.files_upload(first, remote, mode=WriteMode.add, autorename=False, strict_conflict=True)
+            receipt = dbx.files_upload(first, remote, mode=WriteMode.add, autorename=False, strict_conflict=True)
         else:
             session = dbx.files_upload_session_start(first)
             offset = len(first)
@@ -142,21 +156,22 @@ def upload(dbx, local, remote):
             while block := stream.read(CHUNK):
                 cursor = UploadSessionCursor(session_id=session.session_id, offset=offset)
                 if offset + len(block) == size:
-                    dbx.files_upload_session_finish(block, cursor, commit)
+                    receipt = dbx.files_upload_session_finish(block, cursor, commit)
                 else:
                     dbx.files_upload_session_append_v2(block, cursor)
                 offset += len(block)
             if offset != size:
                 raise RuntimeError('Unexpected upload size')
     meta = dbx.files_get_metadata(remote)
-    if meta.size != size or meta.content_hash != expected or meta.path_lower != remote.lower():
+    if (meta.size != size or meta.content_hash != expected or meta.path_lower != remote.lower()
+            or not meta.id or not meta.rev or meta.id != receipt.id or meta.rev != receipt.rev):
         raise RuntimeError('Remote size/hash/path verification failed')
     return meta
 
 
-def plan_retention(entries, folder, new_id, now, days=30, keep=7):
-    if days < 14 or keep < 7:
-        raise ValueError('Minimum retention is 14 days and 7 files')
+def plan_retention(entries, folder, new_id, now, days=30, keep=7, weeks=0, months=0):
+    if days < 14 or keep < 7 or not 0 <= weeks <= 104 or not 0 <= months <= 60:
+        raise ValueError('Invalid retention: minimum 14 days/7 backups; weeks 0-104, months 0-60')
     valid = []
     for entry in entries:
         match = NAME.fullmatch(entry.name)
@@ -169,17 +184,39 @@ def plan_retention(entries, folder, new_id, now, days=30, keep=7):
         if stamp > now or not entry.rev or not entry.id or entry.size <= 0:
             continue
         valid.append((stamp, entry))
-    if len({e.id for _, e in valid}) != len(valid):
+    if (len({e.id for _, e in valid}) != len(valid)
+            or len({e.path_lower for _, e in valid}) != len(valid)):
         raise RuntimeError('Duplicate metadata during listing')
     if not any(e.id == new_id for _, e in valid):
         raise RuntimeError('Verified new backup not found in complete listing')
     valid.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
     cutoff = now - dt.timedelta(days=days)
-    return [e for stamp, e in valid[keep:] if stamp < cutoff and e.id != new_id]
+    protected = {e.id for _, e in valid[:keep]} | {new_id}
+    week_start = now.date() - dt.timedelta(days=now.weekday())
+    month_index = now.year * 12 + now.month
+    seen_weeks, seen_months = set(), set()
+    for stamp, entry in valid:
+        if stamp >= cutoff:
+            protected.add(entry.id)
+        week = stamp.date() - dt.timedelta(days=stamp.weekday())
+        month = stamp.year * 12 + stamp.month
+        if weeks and 0 <= (week_start - week).days // 7 < weeks and week not in seen_weeks:
+            protected.add(entry.id)
+            seen_weeks.add(week)
+        if months and 0 <= month_index - month < months and month not in seen_months:
+            protected.add(entry.id)
+            seen_months.add(month)
+    return [e for _, e in valid if e.id not in protected]
 
 
-def prune(dbx, folder, new, now, enabled, days, keep):
-    candidates = plan_retention(list(list_files(dbx, folder)), folder, new.id, now, days, keep)
+def prune(dbx, folder, new, now, enabled, days, keep, weeks=0, months=0):
+    entries = list(list_files(dbx, folder))
+    verified = [e for e in entries if e.id == new.id]
+    if (len(verified) != 1 or verified[0].rev != new.rev
+            or verified[0].size != new.size
+            or getattr(verified[0], 'content_hash', None) != getattr(new, 'content_hash', None)):
+        raise RuntimeError('Verified upload changed before retention planning')
+    candidates = plan_retention(entries, folder, new.id, now, days, keep, weeks, months)
     LOG.info('Retention candidates: %d; deletion enabled: %s', len(candidates), enabled)
     if not enabled:
         for item in candidates:
@@ -188,19 +225,62 @@ def prune(dbx, folder, new, now, enabled, days, keep):
     if len(candidates) > 50:
         raise RuntimeError('Deletion safety cap exceeded (50); review manually')
     assert_account(dbx)
+    current = dbx.files_get_metadata(new.path_lower)
+    if current.id != new.id or current.rev != new.rev or current.size != new.size or current.content_hash != new.content_hash:
+        raise RuntimeError('Verified upload changed before deletion')
     for item in candidates:
         dbx.files_delete_v2(item.path_lower, parent_rev=item.rev)
         LOG.info('Deleted %s', item.name)
 
 
-def run(dbx, data, work, recipient, folder, enabled, days, keep):
+def run(dbx, data, work, recipient, folder, enabled, days, keep, weeks=0, months=0):
     assert_account(dbx)
     now = dt.datetime.now(UTC)
     name = 'vw-v1-' + now.strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:12] + '.tar.gz.age'
+    LOG.info('Stage: SQLite snapshot and encryption')
     local = encrypt_archive(data, work, recipient, name)
+    LOG.info('Stage: Dropbox upload and verification')
     new = upload(dbx, local, folder + '/' + name)
     LOG.info('Verified backup %s (%d bytes)', name, new.size)
-    prune(dbx, folder, new, dt.datetime.now(UTC), enabled, days, keep)
+    LOG.info('Stage: retention planning')
+    prune(dbx, folder, new, dt.datetime.now(UTC), enabled, days, keep, weeks, months)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def notify_failure():
+    """Optional JSON configuration, no credentials or exception details in payload/log."""
+    path = Path('/run/notifications/config.json')
+    if not path.is_file():
+        return
+    try:
+        settings = json.loads(path.read_text())
+        message = 'Vaultwarden backup job failed. Check local scheduler and container logs.'
+        if settings.get('type') == 'telegram':
+            token = settings['bot_token']
+            if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token):
+                raise ValueError('Invalid bot token format')
+            url = 'https://api.telegram.org/bot' + token + '/sendMessage'
+            payload = {'chat_id': str(settings['chat_id']), 'text': message}
+        elif settings.get('type') == 'webhook':
+            url = settings['url']
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
+                raise ValueError('Use an HTTPS webhook URL without embedded credentials')
+            payload = {'event': 'backup_failed', 'text': message}
+        else:
+            raise ValueError('Unknown notification type')
+        request = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                         headers={'Content-Type': 'application/json'}, method='POST')
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as response:
+            if settings['type'] == 'telegram' and not json.loads(response.read(65536)).get('ok'):
+                raise RuntimeError('Telegram rejected notification')
+        LOG.info('Failure notification delivered')
+    except Exception as exc:
+        LOG.warning('Failure notification failed (%s)', type(exc).__name__)
 
 
 def main():
@@ -224,7 +304,9 @@ def main():
             if enabled not in ('true', 'false'):
                 raise ValueError('ENABLE_PRUNE must be true or false')
             days, keep = int(os.getenv('RETENTION_DAYS', '30')), int(os.getenv('MIN_BACKUPS', '7'))
-            if days < 14 or keep < 7:
+            weeks = int(os.getenv('RETENTION_WEEKS', '12'))
+            months = int(os.getenv('RETENTION_MONTHS', '12'))
+            if days < 14 or keep < 7 or not 0 <= weeks <= 104 or not 0 <= months <= 60:
                 raise ValueError('Unsafe retention settings')
             recipient = required('AGE_RECIPIENT')
             if not re.fullmatch(r'age1[0-9a-z]+', recipient):
@@ -233,10 +315,12 @@ def main():
             with open('/state/backup.lock', 'a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with tempfile.TemporaryDirectory(dir='/work', prefix='vw-') as temp:
-                    run(dbx, Path('/data'), Path(temp), recipient, folder, enabled == 'true', days, keep)
+                    run(dbx, Path('/data'), Path(temp), recipient, folder, enabled == 'true', days, keep, weeks, months)
         return 0
     except Exception as exc:
         LOG.error('Backup/check failed (%s); review configuration or API permissions', type(exc).__name__)
+        if args.command == 'backup':
+            notify_failure()
         return 1
 
 

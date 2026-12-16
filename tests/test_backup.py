@@ -15,7 +15,7 @@ FOLDER = '/vaultwarden-v1'
 def entry(days, prefix=FOLDER):
     stamp = (NOW-dt.timedelta(days=days)).strftime('%Y%m%dT%H%M%SZ')
     name = f'vw-v1-{stamp}-0123456789ab.tar.gz.age'
-    return SimpleNamespace(name=name, path_lower=(prefix+'/'+name).lower(), id=str(days), rev='rev', size=100)
+    return SimpleNamespace(name=name, path_lower=(prefix+'/'+name).lower(), id=str(days), rev='rev', size=100, content_hash='hash')
 
 class Tests(TestCase):
     def test_hash(self):
@@ -37,6 +37,7 @@ class Tests(TestCase):
 
     def test_dry_run_and_revision(self):
         dbx=mock.Mock(); entries=[entry(i) for i in range(32)]
+        dbx.files_get_metadata.return_value = entries[0]
         with mock.patch.object(b,'list_files',return_value=entries), mock.patch.object(b,'assert_account'):
             b.prune(dbx,FOLDER,entries[0],NOW,False,30,7)
             dbx.files_delete_v2.assert_not_called()
@@ -73,3 +74,44 @@ class Tests(TestCase):
         with mock.patch.object(b,'list_files',return_value=entries),mock.patch.object(b,'assert_account'):
             with self.assertRaises(RuntimeError): b.prune(dbx,FOLDER,entries[0],NOW,True,30,7)
             dbx.files_delete_v2.assert_not_called()
+
+
+    def test_tiered_retention(self):
+        entries=[entry(i) for i in range(400)]
+        deleted=b.plan_retention(entries,FOLDER,'0',NOW,30,7,12,12)
+        remaining={e.id for e in entries}-{e.id for e in deleted}
+        self.assertTrue({str(i) for i in range(31)} <= remaining)
+        self.assertTrue('399' not in remaining)
+        for month in range(12):
+            in_month=[e for e in entries if (NOW.year*12+NOW.month)-(NOW-dt.timedelta(days=int(e.id))).year*12-(NOW-dt.timedelta(days=int(e.id))).month==month]
+            self.assertTrue(any(e.id in remaining for e in in_month))
+        for week in range(12):
+            in_week=[e for e in entries if (NOW.date()-dt.timedelta(days=NOW.weekday())-((NOW-dt.timedelta(days=int(e.id))).date()-dt.timedelta(days=(NOW-dt.timedelta(days=int(e.id))).weekday()))).days//7==week]
+            self.assertTrue(any(e.id in remaining for e in in_week))
+
+    def test_changed_verified_file_blocks_delete(self):
+        dbx=mock.Mock(); entries=[entry(i) for i in range(32)]
+        changed=entry(0); changed.rev='changed'
+        dbx.files_get_metadata.return_value=changed
+        with mock.patch.object(b,'list_files',return_value=entries),mock.patch.object(b,'assert_account'):
+            with self.assertRaises(RuntimeError): b.prune(dbx,FOLDER,entries[0],NOW,True,30,7)
+        dbx.files_delete_v2.assert_not_called()
+
+    def test_partial_listing_never_deletes(self):
+        def pages():
+            yield entry(0)
+            raise RuntimeError('page failure')
+        dbx=mock.Mock()
+        with mock.patch.object(b,'list_files',return_value=pages()):
+            with self.assertRaises(RuntimeError): b.prune(dbx,FOLDER,entry(0),NOW,True,30,7)
+        dbx.files_delete_v2.assert_not_called()
+
+    def test_notification_no_secrets_in_payload(self):
+        response=mock.MagicMock(); response.__enter__.return_value=response
+        response.read.return_value=b'{"ok": true}'
+        opener=mock.Mock(); opener.open.return_value=response
+        with mock.patch.object(b.Path,'is_file',return_value=True),mock.patch.object(b.Path,'read_text',return_value='{"type":"telegram","bot_token":"123:fake_secret","chat_id":"42"}'),mock.patch.object(b.urllib.request,'build_opener',return_value=opener):
+            b.notify_failure()
+        req=opener.open.call_args.args[0]
+        self.assertNotIn(b'fake_secret',req.data)
+        self.assertIn(b'backup job failed',req.data)

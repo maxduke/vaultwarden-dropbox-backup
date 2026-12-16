@@ -1,0 +1,4 @@
+services:
+  backup:
+    volumes:
+      - ./notifications/config.json:/run/notifications/config.json:ro

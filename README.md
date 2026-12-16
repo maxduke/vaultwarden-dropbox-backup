@@ -8,7 +8,7 @@ A lightweight, one-shot SQLite Vaultwarden backup tool for Synology and Docker C
 - Includes database, attachments, sends, config.json and common RSA key files when present; excludes live WAL/SHM, symlinks and special files. External volumes, deployment environment and non-SQLite databases are outside scope.
 - age public-key encryption. No private decryption key needed on the NAS. Temporary database and ciphertext use a size-limited tmpfs; configure encrypted swap or disable swap as appropriate.
 - Refresh token authentication and explicit expected account_id check before writes. Dedicated non-root Dropbox folder, unique filenames, chunked uploads and independent remote content-hash/size verification.
-- Pruning disabled by default. Only after a verified upload and complete paginated listing. Exact new-format filenames only, 30 days and at least seven newest backups, 50-file cap, revision-conditional deletes. Legacy files never selected.
+- Pruning disabled by default. Only after a verified upload and complete paginated listing. Exact new-format filenames only, 30 days, 12 calendar weeks, 12 calendar months and at least seven newest backups, 50-file cap, revision-conditional deletes. Legacy files never selected.
 - Non-root, read-only container, dropped capabilities, no Docker socket, overlap lock. One-shot scheduler job.
 
 ## Setup
@@ -71,6 +71,44 @@ Enable scheduler error notifications. Keep the old service until several success
 
 ## Testing and limitations
 
-Run python -m unittest discover -s tests -v. CI builds the image and exercises age encryption and decryption offline. Real Dropbox integration needs local credentials, never CI secrets for a personal vault. SDK pinned, but base image and transitive dependencies are not fully hash locked. No Telegram notifications, weekly/monthly retention or automated application-level restore yet. Not audited or production-certified.
+Run python -m unittest discover -s tests -v. CI builds the image and exercises age encryption and decryption offline. Real Dropbox integration needs local credentials, never CI secrets for a personal vault. SDK pinned, but base image and transitive dependencies are not fully hash locked. Optional failure notifications and tiered retention are available; no automated application-level restore yet. Not audited or production-certified.
 
 References: [Vaultwarden backup guide](https://github.com/dani-garcia/vaultwarden/wiki/Backing-up-your-vault), [Dropbox SDK](https://github.com/dropbox/dropbox-sdk-python), [Dropbox content hash](https://www.dropbox.com/developers/reference/content-hash), [age](https://github.com/FiloSottile/age).
+
+## Migrate legacy Dropbox-Uploader credentials
+
+If using the earlier shell-based backup tool, securely copy its .dropbox_uploader file to a private local temporary path (never the repository). Instead of manually creating secrets/, run this on a trusted host with Python 3:
+
+    umask 077
+    python3 migrate_legacy.py /private/path/.dropbox_uploader
+
+It extracts only OAUTH_APP_KEY, OAUTH_APP_SECRET and OAUTH_REFRESH_TOKEN as literal text without sourcing the shell. It refuses an existing secrets directory. If you followed the manual setup and created an empty secrets directory, remove it with rmdir first. Adjust local ownership for the container user and remove the temporary legacy config after import. Never delete the old container's active config. Continue with account-id, check, a new backup and a restore rehearsal.
+
+## Tiered retention
+
+Defaults: RETENTION_DAYS=30 keeps all recent backups, RETENTION_WEEKS=12 keeps the newest backup in each of the last 12 UTC calendar weeks (including the current week), RETENTION_MONTHS=12 keeps the newest backup in each of the last 12 UTC calendar months (including the current month). The union plus the newest MIN_BACKUPS=7 is protected. Set weeks/months to zero to disable those tiers. Pruning remains off until explicitly enabled. Legacy paths are never selected. Never enable deletion before restore validation; the 50-file cap is intentional.
+
+## Optional failure notification
+
+DSM failure alerts work without configuration. For Telegram or an HTTPS webhook, create notifications/config.json outside Git with mode 0600, readable by the container UID. Telegram example (placeholders):
+
+    {"type":"telegram","bot_token":"REPLACE_ME","chat_id":"REPLACE_ME"}
+
+Webhook example:
+
+    {"type":"webhook","url":"https://example.invalid/backup-alert"}
+
+Run with both Compose files:
+
+    docker compose -f compose.yaml -f compose.notifications.yaml run --rm backup backup
+
+Notifications contain only a generic failure message; redirects are disabled. Delivery errors never replace the backup exit code. Failures before container startup need DSM alerts.
+
+## Published images
+
+Release tags (vMAJOR.MINOR.PATCH, optionally a prerelease suffix) trigger the GHCR workflow. Both amd64 and arm64 test jobs must pass before publication. No floating latest tag is created. The repository owner may need to configure GHCR package visibility. The published image override is optional; use an explicit tested tag or digest in BACKUP_IMAGE:
+
+    docker compose -f compose.yaml -f compose.image.yaml pull
+    docker compose -f compose.yaml -f compose.image.yaml run --rm backup check
+
+Do not use the release override until a tag exists and its publication succeeds. See [Chinese guide](README.zh-CN.md).

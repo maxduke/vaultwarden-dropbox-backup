@@ -7,3 +7,5 @@ __pycache__
 *.age
 *.sqlite3*
 *.tar.gz
+notifications
+.dropbox_uploader
