@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/release.yml'
+      - 'VERSION'
       - 'backup.py'
       - 'migrate_legacy.py'
       - 'Dockerfile'
@@ -37,6 +38,9 @@ jobs:
         run: docker run --platform "${{ matrix.platform }}" --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python vw-backup:test -m unittest discover -s tests -v
   publish:
     needs: test
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+      image: ${{ steps.image.outputs.image }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -60,6 +64,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Build and publish multi-arch image
+        id: image
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag="$GITHUB_REF_NAME"
@@ -73,4 +78,65 @@ jobs:
             --label "org.opencontainers.image.version=$tag" \
             --provenance=true --sbom=true --push -t "$image" .
           docker buildx imagetools inspect "$image"
-          echo "Published image: $image" >> "$GITHUB_STEP_SUMMARY"
+          digest=$(docker buildx imagetools inspect "$image" | awk '$1=="Digest:" {print $2; exit}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          for platform in linux/amd64 linux/arm64; do
+            docker run --pull always --platform "$platform" --rm --network none \
+              -v "$PWD/tests:/app/tests:ro" --entrypoint python "${image%:*}@$digest" -m unittest discover -s tests -v
+          done
+          echo "Published and tested image: $image@$digest" >> "$GITHUB_STEP_SUMMARY"
+  release:
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Detect explicit version change
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if ! git diff --name-only "$BEFORE" "$GITHUB_SHA" | grep -qx VERSION; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version=$(cat VERSION)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+        if: steps.version.outputs.release == 'true'
+      - name: Promote exact tested manifest and create GitHub Release
+        if: steps.version.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          IMAGE: ${{ needs.publish.outputs.image }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing overwrite" >&2
+            exit 1
+          fi
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            current=$(docker buildx imagetools inspect "$IMAGE:$VERSION" | awk '$1=="Digest:" {print $2; exit}')
+            [[ "$current" == "$DIGEST" ]]
+          else
+            docker buildx imagetools create -t "$IMAGE:$VERSION" "$IMAGE@$DIGEST"
+          fi
+          current=$(docker buildx imagetools inspect "$IMAGE:$VERSION" | awk '$1=="Digest:" {print $2; exit}')
+          [[ "$current" == "$DIGEST" ]]
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$VERSION" \
+            --notes "Image: $IMAGE:$VERSION@$DIGEST. Tested on AMD64 and ARM64. SQLite backup and recovery CLI, age encryption, guarded retention, Telegram/Webhook notifications. Real application restore remains deployment-specific. No floating latest tag."
+          echo "Release: $IMAGE:$VERSION@$DIGEST" >> "$GITHUB_STEP_SUMMARY"

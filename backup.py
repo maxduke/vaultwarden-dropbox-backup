@@ -255,6 +255,9 @@ def run(dbx, data, work, recipient, folder, enabled, days, keep, weeks=0, months
     new = upload(dbx, local, folder + '/' + name)
     LOG.info('Verified backup %s (%d bytes)', name, new.size)
     LOG.info('Stage: retention planning')
+    if enabled and not verified_for_prune(recipient, folder):
+        LOG.warning('Pruning blocked: run verify with the current key (within 90 days); upload is safe')
+        enabled = False
     prune(dbx, folder, new, dt.datetime.now(UTC), enabled, days, keep, weeks, months)
 
 
@@ -263,14 +266,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def notify_failure():
+def notify_failure(test=False):
     """Optional JSON configuration, no credentials or exception details in payload/log."""
     path = Path('/run/notifications/config.json')
     if not path.is_file():
-        return
+        if test:
+            LOG.error('Notification config missing: mount /run/notifications/config.json')
+        return False
     try:
         settings = json.loads(path.read_text())
-        message = 'Vaultwarden backup job failed. Check local scheduler and container logs.'
+        message = ('Vaultwarden backup: test notification successful.' if test else
+                   'Vaultwarden backup job failed. Check local scheduler and container logs.')
         if settings.get('type') == 'telegram':
             token = settings['bot_token']
             if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token):
@@ -282,7 +288,7 @@ def notify_failure():
             parsed = urllib.parse.urlsplit(url)
             if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
                 raise ValueError('Use an HTTPS webhook URL without embedded credentials')
-            payload = {'event': 'backup_failed', 'text': message}
+            payload = {'event': 'notification_test' if test else 'backup_failed', 'text': message}
         else:
             raise ValueError('Unknown notification type')
         request = urllib.request.Request(url, data=json.dumps(payload).encode(),
@@ -290,9 +296,11 @@ def notify_failure():
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as response:
             if settings['type'] == 'telegram' and not json.loads(response.read(65536)).get('ok'):
                 raise RuntimeError('Telegram rejected notification')
-        LOG.info('Failure notification delivered')
+        LOG.info('Notification delivered')
+        return True
     except Exception as exc:
-        LOG.warning('Failure notification failed (%s)', type(exc).__name__)
+        LOG.warning('Notification failed (%s)', type(exc).__name__)
+        return False
 
 
 def integer_setting(name, default, minimum, maximum):
@@ -442,6 +450,40 @@ def read_identity(work):
     return key
 
 
+VERIFY_MARKER = Path('/state/recovery-verification.json')
+
+
+def verification_context(recipient, folder):
+    return {'recipient_sha256': hashlib.sha256(recipient.encode()).hexdigest(),
+            'account_id': required('DROPBOX_ACCOUNT_ID'), 'folder': folder.lower()}
+
+
+def verified_for_prune(recipient, folder, marker=None, now=None):
+    marker = VERIFY_MARKER if marker is None else marker
+    now = dt.datetime.now(UTC) if now is None else now
+    try:
+        if marker.is_symlink():
+            return False
+        proof = json.loads(marker.read_text())
+        verified = dt.datetime.fromisoformat(proof['verified_at'])
+        return (proof['context'] == verification_context(recipient, folder)
+                and dt.timedelta(0) <= now-verified <= dt.timedelta(days=90))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def record_verification(recipient, folder, entry, marker=None):
+    marker = VERIFY_MARKER if marker is None else marker
+    info = {'context': verification_context(recipient, folder),
+            'verified_at': dt.datetime.now(UTC).isoformat(),
+            'backup': entry.name, 'rev': entry.rev}
+    with tempfile.TemporaryDirectory(dir=marker.parent, prefix='.verified-') as tmp:
+        temp = Path(tmp)/'proof'
+        temp.write_text(json.dumps(info)+'\n')
+        temp.chmod(0o600)
+        os.replace(temp, marker)
+
+
 def decrypt_verified(encrypted, archive, work):
     key = read_identity(work)
     try:
@@ -449,16 +491,47 @@ def decrypt_verified(encrypted, archive, work):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
         if result.returncode:
             raise RuntimeError('age decryption/authentication failed; check matching private key')
+        return subprocess.check_output(['age-keygen','-y',str(key)],
+                                       text=True, stderr=subprocess.DEVNULL, timeout=15).strip()
     finally:
         key.unlink(missing_ok=True)
+
+
+def mount_source(mountinfo, mountpoint):
+    def unescape(value):
+        return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), value)
+    matches = []
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        if len(fields) >= 6 and unescape(fields[4]) == mountpoint:
+            matches.append((fields[2], unescape(fields[3])))
+    if len(matches) != 1:
+        raise ConfigError('Cannot establish isolated mount source')
+    return matches[0]
+
+
+def mounts_overlap(mountinfo, left, right):
+    dev1, root1 = mount_source(mountinfo, left)
+    dev2, root2 = mount_source(mountinfo, right)
+    if dev1 != dev2:
+        return False
+    common = os.path.commonpath([root1, root2])
+    return common in (root1, root2)
 
 
 def restore_mount():
     target = Path('/restore')
     if not target.is_dir() or not os.path.ismount(target) or target.is_symlink():
         raise ConfigError('Mount a separate private host directory at /restore for download/restore')
-    if Path('/data').exists() and os.path.samefile(target, '/data'):
-        raise ConfigError('Never mount the live data directory at /restore')
+    if Path('/data').exists():
+        if (os.path.samefile(target, '/data')
+                or mounts_overlap(Path('/proc/self/mountinfo').read_text(), '/data', '/restore')):
+            raise ConfigError('Restore export must not overlap live data directory')
+    if target.stat().st_mode & 0o077:
+        raise ConfigError('Restore export directory must be private (chmod 700)')
+    for forbidden in ('/state', '/run/secrets'):
+        if Path(forbidden).exists() and os.path.samefile(target, forbidden):
+            raise ConfigError('Restore export must not be state or secrets directory')
     return target
 
 
@@ -474,13 +547,18 @@ def recovery(dbx, entry, command, work):
         return
     encrypted, archive = work/'backup.age', work/'backup.tar.gz'
     download_verified(dbx, entry, encrypted)
-    decrypt_verified(encrypted, archive, work)
+    recipient = decrypt_verified(encrypted, archive, work)
     encrypted.unlink()
     if command == 'verify':
         target = work/'data'
         target.mkdir(mode=0o700)
         n = unpack_archive(archive, target)
         counts = verify_database(target/'db.sqlite3')
+        if recipient == os.getenv('AGE_RECIPIENT', '').strip():
+            record_verification(recipient, config_folder(), entry)
+            print('Recovery verified for current key; retention safety marker updated.')
+        else:
+            LOG.warning('Historical key verified; pruning authorization unchanged')
     else:
         # Only write into a newly created private subdirectory of an explicit export mount.
         target = Path(tempfile.mkdtemp(prefix='restore-', dir=restore_mount()))
@@ -497,7 +575,7 @@ def recovery(dbx, entry, command, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('account-id', 'check', 'backup', 'list', 'status', 'verify', 'download', 'restore', 'prune-plan'), nargs='?', default='backup')
+    parser.add_argument('command', choices=('account-id', 'check', 'backup', 'list', 'status', 'verify', 'download', 'restore', 'prune-plan', 'notify-test'), nargs='?', default='backup')
     parser.add_argument('filename', nargs='?', default='latest', help='latest or exact filename for verify/download/restore')
     args = parser.parse_args()
     if args.filename != 'latest' and args.command not in ('verify','download','restore'):
@@ -505,6 +583,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     logging.getLogger('dropbox').setLevel(logging.CRITICAL)
     os.umask(0o077)
+    if args.command == 'notify-test':
+        return 0 if notify_failure(test=True) else 1
     stage = 'authentication'
     try:
         with contextlib.closing(connect()) as dbx:
@@ -533,6 +613,7 @@ def main():
                         LOG.error('Latest backup outside freshness threshold (%d hours)', max_age)
                         return 1
                     print('PASS: freshness only (run verify for recovery validation)')
+                    print('Pruning authorization:', 'verified' if verified_for_prune(os.getenv('AGE_RECIPIENT','').strip(), folder) else 'not verified or expired')
                     return 0
                 if args.command == 'prune-plan':
                     _, days, keep, weeks, months = retention_settings()
@@ -545,8 +626,10 @@ def main():
                 stage = 'recovery'
                 entry = choose_backup(entries, args.filename)
                 print(f'Selected backup: {entry.name}')
-                with tempfile.TemporaryDirectory(dir='/work', prefix='recovery-') as temp:
-                    recovery(dbx, entry, args.command, Path(temp))
+                with open('/state/backup.lock','a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with tempfile.TemporaryDirectory(dir='/work', prefix='recovery-') as temp:
+                        recovery(dbx, entry, args.command, Path(temp))
                 return 0
             stage = 'configuration'
             enabled, days, keep, weeks, months = retention_settings()

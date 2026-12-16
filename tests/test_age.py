@@ -1,4 +1,6 @@
 import io
+import os
+from unittest import mock
 from pathlib import Path
 import shutil
 import sqlite3
@@ -21,6 +23,12 @@ class AgeRoundtrip(unittest.TestCase):
             key=root/'identity.txt'
             subprocess.run(['age-keygen',key_mode,'-o',str(key)],check=True,capture_output=True)
             recipient=subprocess.check_output(['age-keygen','-y',str(key)],text=True).strip()
+            with mock.patch.dict(os.environ,{'AGE_RECIPIENT':recipient}):
+                self.assertEqual(backup.age_recipient(),recipient)
+            private=next(line for line in key.read_text().splitlines() if line.startswith('AGE-SECRET-KEY-'))
+            with mock.patch.object(backup.sys.stdin,'isatty',return_value=True), mock.patch.object(backup.getpass,'getpass',return_value=private):
+                self.assertEqual(backup.read_identity(work).read_text().strip(),private)
+            (work/'identity.txt').unlink()
             with sqlite3.connect(data/'db.sqlite3') as db:
                 db.execute('CREATE TABLE users(id INTEGER)'); db.execute('INSERT INTO users VALUES (42)')
             (data/'config.json').write_text('{"fixture":true}')

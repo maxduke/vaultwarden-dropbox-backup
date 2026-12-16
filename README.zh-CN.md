@@ -59,3 +59,7 @@ VPS 使用 cron 或 systemd timer 而不是 DSM；cron 示例（检查时区和 
 为日志配置轮转，启用任务失败提醒。容器 UID 为 0 会打印提示；可逐步迁移至专用低权限用户，不要盲目修改生产文件所有权。
 
 新版支持 age v1.4.0 的传统 X25519 与 PQ 公钥。已有私钥和备份继续兼容，无需轮换。若轮换，务必保留旧私钥用于历史恢复。仍建议用独立实例测试应用登录和附件。
+
+## 1.0 运维
+
+请先运行一次 verify，成功后会在 state/ 写入不含私钥的恢复验证标记。只有当前公钥、Dropbox account_id、目录均一致且最近90天有验证记录，才允许开启的自动清理；否则仍正常上传，只预览删除。换密钥需重新验证，历史私钥必须保留。可将 compose.deploy.yaml 保存为 compose.yaml，以后直接 docker compose run --rm backup verify。Telegram/Webhook 配置文件可挂载 ./notifications/config.json:/run/notifications/config.json:ro，执行 docker compose run --rm backup notify-test 测试；此命令不访问 Dropbox。私钥、Bot Token 不写入 Git 或命令行。restore 输出目录必须独立且权限700，挂载重叠检查不能保证识别所有特殊挂载别名。应用登录及附件可用性仍需独立实例验证。

@@ -83,3 +83,29 @@ class RecoveryTests(TestCase):
     def test_no_tty_refuses_key(self):
         with mock.patch.object(b.sys.stdin,'isatty',return_value=False):
             with self.assertRaises(b.ConfigError): b.read_identity(Path('/work'))
+
+
+    def test_verification_guard_key_scope_and_expiry(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{'DROPBOX_ACCOUNT_ID':'account-a'}):
+            marker=Path(tmp)/'proof.json'
+            entry=SimpleNamespace(name='test',rev='r')
+            self.assertFalse(b.verified_for_prune('age1a','/v',marker))
+            b.record_verification('age1a','/v',entry,marker)
+            self.assertTrue(b.verified_for_prune('age1a','/v',marker))
+            self.assertFalse(b.verified_for_prune('age1b','/v',marker))
+            self.assertFalse(b.verified_for_prune('age1a','/other',marker))
+            self.assertFalse(b.verified_for_prune('age1a','/v',marker,dt.datetime.now(b.UTC)+dt.timedelta(days=91)))
+            with mock.patch.dict(os.environ,{'DROPBOX_ACCOUNT_ID':'account-b'}):
+                self.assertFalse(b.verified_for_prune('age1a','/v',marker))
+            marker.write_text('invalid')
+            self.assertFalse(b.verified_for_prune('age1a','/v',marker))
+
+    def test_mount_overlap(self):
+        info='1 0 8:1 /srv/vault /data ro - ext4 /dev/sda ro\n2 0 8:1 /srv/vault/export /restore rw - ext4 /dev/sda rw'
+        self.assertTrue(b.mounts_overlap(info,'/data','/restore'))
+        self.assertFalse(b.mounts_overlap(info.replace('/srv/vault/export','/srv/export'),'/data','/restore'))
+        self.assertTrue(b.mounts_overlap(info.replace('/srv/vault/export','/srv'),'/data','/restore'))
+
+    def test_missing_notification_config(self):
+        with mock.patch.object(b.Path,'is_file',return_value=False):
+            self.assertFalse(b.notify_failure(test=True))
