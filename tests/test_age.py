@@ -11,11 +11,15 @@ import backup
 @unittest.skipUnless(shutil.which('age') and shutil.which('age-keygen'), 'age executable unavailable')
 class AgeRoundtrip(unittest.TestCase):
     def test_real_encryption_restore(self):
+        self.roundtrip('-pq=false')
+        self.roundtrip('-pq')
+
+    def roundtrip(self, key_mode):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             data=root/'data'; data.mkdir(); work=root/'work'; work.mkdir()
             key=root/'identity.txt'
-            subprocess.run(['age-keygen','-o',str(key)],check=True,capture_output=True)
+            subprocess.run(['age-keygen',key_mode,'-o',str(key)],check=True,capture_output=True)
             recipient=subprocess.check_output(['age-keygen','-y',str(key)],text=True).strip()
             with sqlite3.connect(data/'db.sqlite3') as db:
                 db.execute('CREATE TABLE users(id INTEGER)'); db.execute('INSERT INTO users VALUES (42)')

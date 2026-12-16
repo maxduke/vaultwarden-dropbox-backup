@@ -33,3 +33,29 @@
 ### 预览镜像
 
 发布工作流可从 main 手动运行，或在 main 的发布工作流文件变更时自动运行；双架构测试通过后发布 `preview-<12位commit SHA>`。仅用于测试，不是稳定版本，不发布 latest。GHCR 可能需要仓库所有者调整包可见性后才支持匿名拉取。
+
+## VPS / NAS 无 Git 部署与恢复命令
+
+运行时只需要 compose.deploy.yaml（或原有 compose.nas.yaml）、.env、secrets/、state/，可选 notifications/。保留这些文件和原数据目录，其余源码、测试、.git 均不参与容器运行。BACKUP_IMAGE 固定已验证的 GHCR digest，保留旧值便于回滚。
+
+    docker compose -f compose.deploy.yaml run --rm backup list
+    docker compose -f compose.deploy.yaml run --rm backup status
+    docker compose -f compose.deploy.yaml run --rm backup prune-plan
+    docker compose -f compose.deploy.yaml run --rm backup verify
+
+verify 从 Dropbox 下载真实备份并校验 revision 和哈希，交互输入私钥，验证归档和数据库；不写生产数据。也可指定完整备份文件名。私钥和明文短暂存在 tmpfs（可能使用 swap），大备份需要调大 WORK_SIZE。不要把私钥放入 .env 或定时任务。status 只检查备份新鲜度（默认 36 小时），不等于恢复验证。
+
+download 和 restore 需要显式挂载独立、私有的输出目录：
+
+    docker compose -f compose.deploy.yaml run --rm -v /private/restore-export:/restore backup download
+    docker compose -f compose.deploy.yaml run --rm -v /private/restore-export:/restore backup restore
+
+download 只导出密文；restore 创建新的 restore-* 子目录，拒绝危险归档路径，并检查数据库。禁止映射生产目录。明文导出需要用户自行安全清理。
+
+VPS 使用 cron 或 systemd timer 而不是 DSM；cron 示例（检查时区和 docker 路径）：
+
+    0 1 * * * cd /opt/docker/vaultwarden-dropbox-backup && /usr/bin/docker compose -f compose.deploy.yaml run --rm -T backup backup >> /var/log/vaultwarden-backup.log 2>&1
+
+为日志配置轮转，启用任务失败提醒。容器 UID 为 0 会打印提示；可逐步迁移至专用低权限用户，不要盲目修改生产文件所有权。
+
+新版支持 age v1.4.0 的传统 X25519 与 PQ 公钥。已有私钥和备份继续兼容，无需轮换。若轮换，务必保留旧私钥用于历史恢复。仍建议用独立实例测试应用登录和附件。

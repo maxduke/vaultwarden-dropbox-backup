@@ -1,5 +1,10 @@
 """One-shot, SQLite-only Vaultwarden backup to Dropbox."""
 import argparse
+import getpass
+import warnings
+import sys
+import shutil
+import gzip
 import json
 import urllib.request
 import urllib.parse
@@ -25,24 +30,31 @@ NAME = re.compile(r"vw-v1-(\d{8}T\d{6}Z)-[a-f0-9]{12}\.tar\.gz\.age\Z")
 LOG = logging.getLogger('vw-backup')
 
 
+class ConfigError(ValueError):
+    """Only controlled, non-secret diagnostic messages."""
+
+
 def required(name):
     value = os.environ.get(name, '').strip()
     if not value:
-        raise ValueError(f'Missing {name}')
+        raise ConfigError(f'Missing {name}')
     return value
 
 
 def secret(name):
-    value = Path('/run/secrets', name).read_text().strip()
+    try:
+        value = Path('/run/secrets', name).read_text().strip()
+    except OSError:
+        raise ConfigError(f'Cannot read secret {name}; check file and UID permissions') from None
     if not value:
-        raise ValueError(f'Empty secret {name}')
+        raise ConfigError(f'Empty secret {name}')
     return value
 
 
 def config_folder():
     folder = os.getenv('DROPBOX_FOLDER', '/vaultwarden-v1')
     if not re.fullmatch(r'/[a-zA-Z0-9_-]+', folder):
-        raise ValueError('Use a dedicated, non-root, single-level Dropbox folder')
+        raise ConfigError('DROPBOX_FOLDER must be a dedicated non-root single-level folder')
     return folder
 
 
@@ -81,7 +93,7 @@ def encrypt_archive(data, work, recipient, name):
     snap = work / 'db.sqlite3'
     output = work / name
     db_snapshot(data / 'db.sqlite3', snap)
-    proc = subprocess.Popen(['age', '-r', recipient, '-o', str(output)], stdin=subprocess.PIPE)
+    proc = subprocess.Popen(['age', '-r', recipient, '-o', str(output)], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
     # The writer can block on a hung child, so a watchdog kills the process.
     import threading
     watchdog = threading.Timer(1800, proc.kill)
@@ -123,7 +135,7 @@ def connect():
 
 def assert_account(dbx):
     if dbx.users_get_current_account().account_id != required('DROPBOX_ACCOUNT_ID'):
-        raise ValueError('Dropbox account ID mismatch; refusing all writes')
+        raise ConfigError('DROPBOX_ACCOUNT_ID mismatch; refusing operation')
 
 
 def list_files(dbx, folder):
@@ -283,13 +295,217 @@ def notify_failure():
         LOG.warning('Failure notification failed (%s)', type(exc).__name__)
 
 
+def integer_setting(name, default, minimum, maximum):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        raise ConfigError(f'{name} must be an integer') from None
+    if not minimum <= value <= maximum:
+        raise ConfigError(f'{name} must be between {minimum} and {maximum}')
+    return value
+
+
+def retention_settings():
+    enabled = os.getenv('ENABLE_PRUNE', 'false').lower()
+    if enabled not in ('true', 'false'):
+        raise ConfigError('ENABLE_PRUNE must be true or false')
+    return (enabled == 'true', integer_setting('RETENTION_DAYS', 30, 14, 36500),
+            integer_setting('MIN_BACKUPS', 7, 7, 100000),
+            integer_setting('RETENTION_WEEKS', 12, 0, 104),
+            integer_setting('RETENTION_MONTHS', 12, 0, 60))
+
+
+def age_recipient():
+    value = required('AGE_RECIPIENT')
+    if not re.fullmatch(r'(?:age1[0-9a-z]{58}|age1pq1[0-9a-z]{60,3000})', value):
+        raise ConfigError('AGE_RECIPIENT must contain exactly one native age public key, not an identity or keygen output')
+    # Validate actual encoding and support before taking a database snapshot.
+    result = subprocess.run(['age', '-r', value], input=b'', stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=15)
+    if result.returncode:
+        raise ConfigError('AGE_RECIPIENT rejected by installed age; check public key and age version')
+    return value
+
+
+def backup_entries(dbx, folder):
+    result = []
+    seen = set()
+    for entry in list_files(dbx, folder):
+        match = NAME.fullmatch(entry.name)
+        if not match:
+            continue
+        try:
+            stamp = dt.datetime.strptime(match[1], '%Y%m%dT%H%M%SZ').replace(tzinfo=UTC)
+        except ValueError:
+            continue
+        if (entry.path_lower != (folder+'/'+entry.name).lower()
+                or not entry.id or not entry.rev or entry.size <= 0
+                or not re.fullmatch(r'[a-f0-9]{64}', entry.content_hash or '')):
+            raise RuntimeError('Invalid metadata for recognized backup')
+        if entry.name in seen:
+            raise RuntimeError('Duplicate backup name')
+        seen.add(entry.name)
+        result.append((stamp, entry))
+    return sorted(result, key=lambda pair: (pair[0], pair[1].name), reverse=True)
+
+
+def choose_backup(entries, filename):
+    if filename == 'latest':
+        if entries:
+            return entries[0][1]
+    else:
+        if not NAME.fullmatch(filename):
+            raise ConfigError('Select latest or an exact vw-v1 backup filename, not a path')
+        for _, entry in entries:
+            if entry.name == filename:
+                return entry
+    raise ConfigError('No matching backup found in configured Dropbox folder')
+
+
+def download_verified(dbx, entry, target):
+    receipt = dbx.files_download_to_file(str(target), entry.path_lower, rev=entry.rev)
+    if (receipt.id != entry.id or receipt.rev != entry.rev
+            or receipt.size != entry.size or receipt.content_hash != entry.content_hash
+            or target.stat().st_size != entry.size or content_hash(target) != entry.content_hash):
+        raise RuntimeError('Downloaded backup did not match selected metadata/hash')
+    LOG.info('Downloaded ciphertext verified (%d bytes)', entry.size)
+
+
+ARCHIVE_FILES = {'db.sqlite3', 'config.json', 'rsa_key.pem', 'rsa_key.pub.pem', 'rsa_key.der'}
+ARCHIVE_DIRS = {'attachments', 'sends'}
+
+
+def unpack_archive(archive, target, full=False):
+    """Validate all archive members and read their complete payload; never extract links."""
+    seen = set()
+    file_count = 0
+    with gzip.open(archive, 'rb') as gz:
+        with tarfile.open(fileobj=gz, mode='r|') as tar:
+            for member in tar:
+                name = member.name.rstrip('/')
+                parts = name.split('/')
+                if (not name or '\\' in name or any(p in ('', '.', '..') for p in parts)
+                        or name in seen or not (member.isfile() or member.isdir())
+                        or (parts[0] in ARCHIVE_FILES and (len(parts) != 1 or not member.isfile()))
+                        or (parts[0] in ARCHIVE_DIRS and len(parts) == 1 and not member.isdir())
+                        or parts[0] not in ARCHIVE_FILES | ARCHIVE_DIRS):
+                    raise RuntimeError('Unsafe or unexpected archive member')
+                seen.add(name)
+                dest = target.joinpath(*parts)
+                if member.isdir():
+                    if full:
+                        dest.mkdir(parents=True, exist_ok=True)
+                    continue
+                file_count += 1
+                with tar.extractfile(member) as src:
+                    if full or name == 'db.sqlite3':
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        with dest.open('xb') as dst:
+                            shutil.copyfileobj(src, dst, 1024 * 1024)
+                    else:
+                        while src.read(1024 * 1024):
+                            pass
+        # Force gzip trailer/CRC validation, even beyond the tar end marker.
+        while gz.read(1024 * 1024):
+            pass
+    if 'db.sqlite3' not in seen:
+        raise RuntimeError('Archive missing database')
+    return file_count
+
+
+def verify_database(path):
+    # immutable is safe only for this private, freshly extracted offline snapshot.
+    with contextlib.closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1', uri=True)) as db:
+        if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+            raise RuntimeError('Restored database failed integrity check')
+        counts = {}
+        for table in ('users', 'ciphers', 'attachments'):
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                raise RuntimeError('Restored database missing expected Vaultwarden table')
+            counts[table] = db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+    return counts
+
+
+def read_identity(work):
+    if not sys.stdin.isatty():
+        raise ConfigError('Interactive TTY required for private key; never pass it as an argument or environment variable')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', getpass.GetPassWarning)
+        try:
+            value = getpass.getpass('Enter age private key (hidden): ').strip()
+        except getpass.GetPassWarning:
+            raise ConfigError('Cannot securely hide private key input; aborting') from None
+    if not re.fullmatch(r'AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]{50,3000}', value):
+        raise ConfigError('Enter only a single native age private key line')
+    key = work / 'identity.txt'
+    key.write_text(value+'\n')
+    return key
+
+
+def decrypt_verified(encrypted, archive, work):
+    key = read_identity(work)
+    try:
+        result = subprocess.run(['age','-d','-i',str(key),'-o',str(archive),str(encrypted)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
+        if result.returncode:
+            raise RuntimeError('age decryption/authentication failed; check matching private key')
+    finally:
+        key.unlink(missing_ok=True)
+
+
+def restore_mount():
+    target = Path('/restore')
+    if not target.is_dir() or not os.path.ismount(target) or target.is_symlink():
+        raise ConfigError('Mount a separate private host directory at /restore for download/restore')
+    if Path('/data').exists() and os.path.samefile(target, '/data'):
+        raise ConfigError('Never mount the live data directory at /restore')
+    return target
+
+
+def recovery(dbx, entry, command, work):
+    if command == 'download':
+        target = restore_mount()
+        with tempfile.TemporaryDirectory(dir=target, prefix='.download-') as tmp:
+            encrypted = Path(tmp)/'ciphertext'
+            download_verified(dbx, entry, encrypted)
+            # Atomic, no overwrite even if a competing process creates this filename.
+            os.link(encrypted, target/entry.name)
+        print(f'Encrypted backup saved: /restore/{entry.name}')
+        return
+    encrypted, archive = work/'backup.age', work/'backup.tar.gz'
+    download_verified(dbx, entry, encrypted)
+    decrypt_verified(encrypted, archive, work)
+    encrypted.unlink()
+    if command == 'verify':
+        target = work/'data'
+        target.mkdir(mode=0o700)
+        n = unpack_archive(archive, target)
+        counts = verify_database(target/'db.sqlite3')
+    else:
+        # Only write into a newly created private subdirectory of an explicit export mount.
+        target = Path(tempfile.mkdtemp(prefix='restore-', dir=restore_mount()))
+        try:
+            n = unpack_archive(archive, target, full=True)
+            counts = verify_database(target/'db.sqlite3')
+        except BaseException:
+            shutil.rmtree(target)
+            raise
+        print(f'Restored data: {target}')
+    print(f'PASS: age authentication, {n} archive files, SQLite integrity; {json.dumps(counts)}')
+    print('Application login and attachment usability require separate Vaultwarden rehearsal.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('account-id', 'check', 'backup'), nargs='?', default='backup')
+    parser.add_argument('command', choices=('account-id', 'check', 'backup', 'list', 'status', 'verify', 'download', 'restore', 'prune-plan'), nargs='?', default='backup')
+    parser.add_argument('filename', nargs='?', default='latest', help='latest or exact filename for verify/download/restore')
     args = parser.parse_args()
+    if args.filename != 'latest' and args.command not in ('verify','download','restore'):
+        parser.error('filename only supported for verify/download/restore')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     logging.getLogger('dropbox').setLevel(logging.CRITICAL)
     os.umask(0o077)
+    stage = 'authentication'
     try:
         with contextlib.closing(connect()) as dbx:
             if args.command == 'account-id':
@@ -300,17 +516,44 @@ def main():
             if args.command == 'check':
                 LOG.info('Account verified; %d files in destination', sum(1 for _ in list_files(dbx, folder)))
                 return 0
-            enabled = os.getenv('ENABLE_PRUNE', 'false').lower()
-            if enabled not in ('true', 'false'):
-                raise ValueError('ENABLE_PRUNE must be true or false')
-            days, keep = int(os.getenv('RETENTION_DAYS', '30')), int(os.getenv('MIN_BACKUPS', '7'))
-            weeks = int(os.getenv('RETENTION_WEEKS', '12'))
-            months = int(os.getenv('RETENTION_MONTHS', '12'))
-            if days < 14 or keep < 7 or not 0 <= weeks <= 104 or not 0 <= months <= 60:
-                raise ValueError('Unsafe retention settings')
-            recipient = required('AGE_RECIPIENT')
-            if not re.fullmatch(r'age1[0-9a-z]+', recipient):
-                raise ValueError('Use a native age public recipient')
+            if args.command in ('list','status','verify','download','restore','prune-plan'):
+                stage = 'listing'
+                entries = backup_entries(dbx, folder)
+                if args.command == 'list':
+                    for stamp, entry in entries:
+                        print(f'{stamp.isoformat()}  {entry.size:>12} bytes  {entry.name}')
+                    print(f'{len(entries)} recognized backups')
+                    return 0
+                if args.command == 'status':
+                    max_age = integer_setting('MAX_BACKUP_AGE_HOURS', 36, 1, 8760)
+                    latest = choose_backup(entries, 'latest')
+                    hours = (dt.datetime.now(UTC)-entries[0][0]).total_seconds()/3600
+                    print(f'{len(entries)} backups; latest {latest.name}; {hours:.1f} hours old')
+                    if not 0 <= hours <= max_age:
+                        LOG.error('Latest backup outside freshness threshold (%d hours)', max_age)
+                        return 1
+                    print('PASS: freshness only (run verify for recovery validation)')
+                    return 0
+                if args.command == 'prune-plan':
+                    _, days, keep, weeks, months = retention_settings()
+                    latest = choose_backup(entries, 'latest')
+                    candidates = plan_retention([e for _, e in entries], folder, latest.id, dt.datetime.now(UTC), days, keep, weeks, months)
+                    for entry in candidates:
+                        print(f'Would delete {entry.name}')
+                    print(f'{len(candidates)} candidates; no files deleted')
+                    return 0
+                stage = 'recovery'
+                entry = choose_backup(entries, args.filename)
+                print(f'Selected backup: {entry.name}')
+                with tempfile.TemporaryDirectory(dir='/work', prefix='recovery-') as temp:
+                    recovery(dbx, entry, args.command, Path(temp))
+                return 0
+            stage = 'configuration'
+            enabled, days, keep, weeks, months = retention_settings()
+            recipient = age_recipient()
+            if os.geteuid() == 0:
+                LOG.warning('Running as UID 0; use a dedicated non-root UID when data permissions permit')
+            stage = 'backup'
             dbx.files_list_folder(folder, limit=1)
             with open('/state/backup.lock', 'a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -318,7 +561,10 @@ def main():
                     run(dbx, Path('/data'), Path(temp), recipient, folder, enabled == 'true', days, keep, weeks, months)
         return 0
     except Exception as exc:
-        LOG.error('Backup/check failed (%s); review configuration or API permissions', type(exc).__name__)
+        if isinstance(exc, ConfigError):
+            LOG.error('%s: %s', stage, exc)
+        else:
+            LOG.error('%s failed (%s); check previous stage, Dropbox scope, free tmpfs and permissions', stage, type(exc).__name__)
         if args.command == 'backup':
             notify_failure()
         return 1

@@ -116,3 +116,35 @@ Do not use the release override until a tag exists and its publication succeeds.
 ### Preview images
 
 The publication workflow can also run manually from main or when its definition changes on main. A successful run publishes `preview-<12-character commit SHA>` to GHCR after both architecture test jobs pass. Preview images are for evaluation only; no `latest` tag is published. Package visibility may require owner configuration before anonymous pulls work. The release build rebuilds from the tested source revision; base and transitive dependencies are not fully locked.
+
+## Image-only deployment (Linux VPS or NAS)
+
+No checkout is needed at runtime. Keep a private directory with compose.deploy.yaml (or your existing compose.nas.yaml), .env, secrets/, state/ and optional notifications/. Copy the deployment Compose file from the corresponding source revision. Pin BACKUP_IMAGE to a published digest, and keep the previous digest for rollback. Never delete the directory containing actual data or credentials.
+
+    docker compose -f compose.deploy.yaml pull
+    docker compose -f compose.deploy.yaml run --rm backup check
+    docker compose -f compose.deploy.yaml run --rm backup status
+    docker compose -f compose.deploy.yaml run --rm backup list
+    docker compose -f compose.deploy.yaml run --rm backup prune-plan
+    docker compose -f compose.deploy.yaml run --rm backup verify
+
+The verify command downloads the latest ciphertext, checks its exact Dropbox revision and content hash, asks for the native private key with no echo, validates the entire archive and checks SQLite. It does not modify production data or Dropbox. Use a trusted host: the key and plaintext briefly exist in tmpfs, which may be swapped. Increase WORK_SIZE for recovery (ciphertext + compressed plaintext + database, plus overhead). Never store an identity in .env or a scheduled job. Optional exact filename after verify selects an older backup.
+
+Export to a separate, private host directory (never a production data path):
+
+    umask 077
+    mkdir -m 700 /private/restore-export
+    docker compose -f compose.deploy.yaml run --rm -v /private/restore-export:/restore backup download
+    docker compose -f compose.deploy.yaml run --rm -v /private/restore-export:/restore backup restore
+
+download exports encrypted data only. restore prompts for the key, refuses unsafe archive members, and creates a new private restore-* directory. Check output ownership before using it. Application login/attachment usability still requires an isolated Vaultwarden instance. Never extract directly over live data. Plaintext exports persist until manually removed.
+
+status reports cloud freshness (MAX_BACKUP_AGE_HOURS=36), not decryption validity. prune-plan never deletes. Retention changes apply on the next successful backup only when ENABLE_PRUNE=true.
+
+For Linux VPS, schedule using root crontab (adjust time zone and Docker path; use -T for noninteractive runs):
+
+    0 1 * * * cd /opt/docker/vaultwarden-dropbox-backup && /usr/bin/docker compose -f compose.deploy.yaml run --rm -T backup backup >> /var/log/vaultwarden-backup.log 2>&1
+
+Configure logrotate and alerting for scheduler failures. Use DSM Task Scheduler instead on Synology. Keep the old backup service until the new schedule and restore are verified. Running as root emits a warning; use a dedicated UID with read access to data/WAL/SHM and write access to state when possible. Do not alter live data ownership blindly.
+
+The new image builds age v1.4.0 from the upstream Go module with checksum verification. Existing X25519 backups and keys remain compatible; native PQ recipients are also accepted. Do not rotate an existing key without retaining the old identity for all earlier archives. Go/Python base tags and Python transitive dependencies remain mutable; prefer pinning the published image digest.

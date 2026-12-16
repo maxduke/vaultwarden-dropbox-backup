@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/release.yml'
+      - 'backup.py'
+      - 'migrate_legacy.py'
+      - 'Dockerfile'
+      - 'requirements.txt'
+      - 'tests/**'
     tags:
       - 'v*'
 permissions:
@@ -19,7 +24,7 @@ jobs:
       matrix:
         platform: [linux/amd64, linux/arm64]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,7 +38,7 @@ jobs:
   publish:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     permissions:
       contents: read
       packages: write
