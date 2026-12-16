@@ -1,0 +1,9 @@
+.git
+.env
+secrets
+state
+__pycache__
+.pytest_cache
+*.age
+*.sqlite3*
+*.tar.gz

@@ -1,2 +1,76 @@
-# vaultwarden-dropbox-backup
-Secure, lightweight Vaultwarden backups to Dropbox without rclone.
+# Vaultwarden Dropbox Backup
+
+A lightweight, one-shot SQLite Vaultwarden backup tool for Synology and Docker Compose. Uses the official Dropbox Python SDK, not rclone or Dropbox-Uploader. Initial MVP; do not replace a working backup system until a real restore has been tested.
+
+## Safety model
+
+- SQLite online backup with a five-minute progress deadline and integrity check.
+- Includes database, attachments, sends, config.json and common RSA key files when present; excludes live WAL/SHM, symlinks and special files. External volumes, deployment environment and non-SQLite databases are outside scope.
+- age public-key encryption. No private decryption key needed on the NAS. Temporary database and ciphertext use a size-limited tmpfs; configure encrypted swap or disable swap as appropriate.
+- Refresh token authentication and explicit expected account_id check before writes. Dedicated non-root Dropbox folder, unique filenames, chunked uploads and independent remote content-hash/size verification.
+- Pruning disabled by default. Only after a verified upload and complete paginated listing. Exact new-format filenames only, 30 days and at least seven newest backups, 50-file cap, revision-conditional deletes. Legacy files never selected.
+- Non-root, read-only container, dropped capabilities, no Docker socket, overlap lock. One-shot scheduler job.
+
+## Setup
+
+Generate an age key on a trusted computer:
+
+    umask 077
+    age-keygen -o vaultwarden-restore-key.txt
+    age-keygen -y vaultwarden-restore-key.txt
+
+Keep two protected offline copies of the private identity. Only the public age1 recipient belongs in .env.
+
+Clone to a new directory on the NAS, separate from the old backup service:
+
+    umask 077
+    mkdir -p secrets state
+    cp .env.example .env
+    chmod 600 .env
+    chmod 700 secrets state
+
+Set the actual Vaultwarden data path, appropriate numeric UID/GID with read access to SQLite including WAL/SHM and write access to state, and age recipient in .env. Do not change ownership of the live database. Adjust WORK_SIZE for the snapshot plus encrypted archive and overhead.
+
+Using a trusted local editor, create secrets/dropbox_app_key, secrets/dropbox_app_secret and secrets/dropbox_refresh_token, each containing only the respective raw value, not shell assignments. Reuse existing OAuth credentials where possible. Set mode 0600 and ownership readable by the container UID/GID. Do not put tokens, keys or real backups in Git or chat.
+
+Dropbox scopes: account_info.read, files.metadata.read, files.content.write, and files.content.read if using API downloads. Prefer App Folder access. Create the vaultwarden-v1 subfolder in the Dropbox app root using the web UI. Never revoke the existing token while the old service is running.
+
+    docker compose build
+    docker compose run --rm backup account-id
+
+Verify the account ID belongs to the intended account and set DROPBOX_ACCOUNT_ID in .env.
+
+    docker compose run --rm backup check
+    docker compose run --rm backup backup
+
+The final command uploads an encrypted backup and previews retention; it does not delete files with ENABLE_PRUNE=false. Check exit status, verified-upload logs and the actual Dropbox file.
+
+## Restore rehearsal (required before migration)
+
+Download the newest encrypted archive onto a trusted machine with age and sqlite3 installed. Use a private, fresh directory. Never extract into the live data folder.
+
+    umask 077
+    mkdir restore-test
+    age -d -i /safe/path/vaultwarden-restore-key.txt -o restore-test/backup.tar.gz downloaded.tar.gz.age
+    tar -tzf restore-test/backup.tar.gz
+    mkdir restore-test/data
+    tar -xzf restore-test/backup.tar.gz -C restore-test/data
+    sqlite3 restore-test/data/db.sqlite3 'PRAGMA integrity_check;'
+
+Expect ok. Start an isolated Vaultwarden test instance of the same version, disable external integrations, and test login, vault items and known attachments. Remove plaintext test material securely. For real restore stop the server, preserve current data, restore to a new empty directory with correct ownership and matching deployment configuration; never combine restored DB with stale WAL/SHM.
+
+SQLite snapshot is transactionally consistent, but attachment and Send files are not atomically captured with it. For strict consistency use a coordinated maintenance window or filesystem snapshot. Read-only SQLite may fail if WAL/SHM cannot be accessed; do not use immutable=1 to bypass this.
+
+## Schedule and migration
+
+Run daily at 01:00 using DSM Task Scheduler from the cloned project directory:
+
+    docker compose run --rm backup backup
+
+Enable scheduler error notifications. Keep the old service until several successful new runs and a successful restore rehearsal. Only then disable the old task and consider ENABLE_PRUNE=true. Keep legacy encrypted archives and their restore credentials separately.
+
+## Testing and limitations
+
+Run python -m unittest discover -s tests -v. CI builds the image and exercises age encryption and decryption offline. Real Dropbox integration needs local credentials, never CI secrets for a personal vault. SDK pinned, but base image and transitive dependencies are not fully hash locked. No Telegram notifications, weekly/monthly retention or automated application-level restore yet. Not audited or production-certified.
+
+References: [Vaultwarden backup guide](https://github.com/dani-garcia/vaultwarden/wiki/Backing-up-your-vault), [Dropbox SDK](https://github.com/dropbox/dropbox-sdk-python), [Dropbox content hash](https://www.dropbox.com/developers/reference/content-hash), [age](https://github.com/FiloSottile/age).

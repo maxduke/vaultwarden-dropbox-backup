@@ -1,0 +1,14 @@
+name: Tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t vw-backup:test .
+      - name: Unit and real age round-trip tests
+        run: docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python vw-backup:test -m unittest discover -s tests -v

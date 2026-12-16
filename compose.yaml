@@ -1,0 +1,32 @@
+services:
+  backup:
+    build: .
+    user: "${BACKUP_UID:?set BACKUP_UID}:${BACKUP_GID:?set BACKUP_GID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    environment:
+      DROPBOX_ACCOUNT_ID: ${DROPBOX_ACCOUNT_ID:-}
+      DROPBOX_FOLDER: ${DROPBOX_FOLDER:-/vaultwarden-v1}
+      AGE_RECIPIENT: ${AGE_RECIPIENT:-}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      MIN_BACKUPS: ${MIN_BACKUPS:-7}
+      ENABLE_PRUNE: ${ENABLE_PRUNE:-false}
+    volumes:
+      - ${VAULTWARDEN_DATA:?set VAULTWARDEN_DATA}:/data:ro
+      - ./state:/state:rw
+    tmpfs:
+      - /work:rw,noexec,nosuid,nodev,mode=1777,size=${WORK_SIZE:-512m}
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=32m
+    secrets:
+      - dropbox_app_key
+      - dropbox_app_secret
+      - dropbox_refresh_token
+secrets:
+  dropbox_app_key:
+    file: ./secrets/dropbox_app_key
+  dropbox_app_secret:
+    file: ./secrets/dropbox_app_secret
+  dropbox_refresh_token:
+    file: ./secrets/dropbox_refresh_token
