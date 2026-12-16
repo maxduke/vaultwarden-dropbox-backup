@@ -112,3 +112,7 @@ Release tags (vMAJOR.MINOR.PATCH, optionally a prerelease suffix) trigger the GH
     docker compose -f compose.yaml -f compose.image.yaml run --rm backup check
 
 Do not use the release override until a tag exists and its publication succeeds. See [Chinese guide](README.zh-CN.md).
+
+### Preview images
+
+The publication workflow can also run manually from main or when its definition changes on main. A successful run publishes `preview-<12-character commit SHA>` to GHCR after both architecture test jobs pass. Preview images are for evaluation only; no `latest` tag is published. Package visibility may require owner configuration before anonymous pulls work. The release build rebuilds from the tested source revision; base and transitive dependencies are not fully locked.

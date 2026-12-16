@@ -29,3 +29,7 @@
 发布后可以使用 compose.image.yaml 并设置 BACKUP_IMAGE 为经过验证的 GHCR 版本或 digest；使用两份 Compose 文件，要求支持 !reset 的 Docker Compose（2.24.4+ 推荐）。旧版 Compose 可继续本地构建。AMD64/ARM64 发布前分别运行测试。
 
 更多权限、恢复操作、限制及示例见 [English README](README.md)。
+
+### 预览镜像
+
+发布工作流可从 main 手动运行，或在 main 的发布工作流文件变更时自动运行；双架构测试通过后发布 `preview-<12位commit SHA>`。仅用于测试，不是稳定版本，不发布 latest。GHCR 可能需要仓库所有者调整包可见性后才支持匿名拉取。
