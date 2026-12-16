@@ -1,5 +1,5 @@
 # Compile the versioned upstream age module with Go's checksum database enabled.
-FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS age-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS age-builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG AGE_VERSION=v1.4.0
